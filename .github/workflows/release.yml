@@ -1,0 +1,53 @@
+# Pushed by sextb's deploy/tv-github-release.php: makes the release of release/tv.json.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the APK and check it
+        run: |
+          set -euo pipefail
+          apk=$(jq -r '.apk_url | split("/") | last' release/tv.json)
+          sha=$(jq -r .sha256 release/tv.json)
+          [[ "$apk" =~ ^sextb-tv-[0-9.]+\.apk$ && "$sha" =~ ^[0-9a-f]{64}$ ]]
+          for domain in $(jq -r '.domains[]' release/tv.json); do
+            curl -fsSL --retry 2 --max-time 180 -A 'Mozilla/5.0 (Linux; Android 12) sextb-tv-release' -o "$apk" "https://$domain/tvapp/$apk" \
+              && echo "$sha  $apk" | sha256sum -c - && ok=1 && break
+            echo "::warning::no valid APK from $domain"
+          done
+          [ "${ok:-}" = 1 ]
+          echo "APK=$apk" >> "$GITHUB_ENV"
+          echo "TAG=v$(jq -r .version_name release/tv.json)" >> "$GITHUB_ENV"
+
+      - name: Release
+        run: |
+          set -euo pipefail
+          jq -r .changelog release/tv.json > notes.txt
+          # Again for the same version: its files are replaced.
+          gh release view "$TAG" > /dev/null 2>&1 || gh release create "$TAG" --draft --title "SEXTB TV ${TAG#v}" --notes-file notes.txt --target "$GITHUB_SHA"
+          gh release upload "$TAG" "$APK" release/tv.json --clobber
+          gh release edit "$TAG" --draft=false --latest
+
+      - name: Keep the last 3 releases
+        run: |
+          gh release list --limit 50 --json tagName,publishedAt --jq 'sort_by(.publishedAt) | reverse | .[3:] | .[].tagName' \
+            | while read -r old; do gh release delete "$old" --yes --cleanup-tag; done
